@@ -2,7 +2,13 @@ import { afterEach, describe, it } from "mocha"
 import sinon from "sinon"
 import "should"
 import { anthropicModels } from "@shared/api"
-import { ANTHROPIC_FAST_MODE_BETA, AnthropicHandler } from "../anthropic"
+import {
+	ANTHROPIC_COMPUTER_USE_BETA_2024,
+	ANTHROPIC_COMPUTER_USE_BETA_2025,
+	ANTHROPIC_FAST_MODE_BETA,
+	AnthropicHandler,
+	detectComputerUseBeta,
+} from "../anthropic"
 
 describe("AnthropicHandler", () => {
 	afterEach(() => {
@@ -207,6 +213,106 @@ describe("AnthropicHandler", () => {
 			requestBody.should.have.property("output_config")
 			requestBody.output_config.should.deepEqual({ effort: "xhigh" })
 			should(requestBody.temperature).equal(undefined)
+		})
+
+		it("should route computer_20250124 tool requests through beta API with computer-use-2025-01-24 beta", async () => {
+			const handler = new AnthropicHandler({
+				apiKey: "test-api-key",
+				apiModelId: "claude-opus-4-7",
+			})
+
+			const standardCreate = sinon.stub().resolves(createAsyncIterable())
+			const betaCreate = sinon.stub().resolves(createAsyncIterable())
+
+			sinon.stub(handler as unknown as { ensureClient: () => unknown }, "ensureClient").returns({
+				messages: { create: standardCreate },
+				beta: { messages: { _client: {}, create: betaCreate } },
+			})
+
+			const computerTool = {
+				type: "computer_20250124",
+				name: "computer",
+				display_width_px: 1280,
+				display_height_px: 800,
+			} as any
+
+			for await (const _chunk of handler.createMessage(
+				"system",
+				[{ role: "user", content: "screenshot" }],
+				[computerTool],
+			)) {
+			}
+
+			sinon.assert.notCalled(standardCreate)
+			sinon.assert.calledOnce(betaCreate)
+			sinon.assert.calledWithMatch(betaCreate, {
+				betas: [ANTHROPIC_COMPUTER_USE_BETA_2025],
+				stream: true,
+			})
+		})
+
+		it("should route computer_20241022 tool requests through beta API with computer-use-2024-10-22 beta", async () => {
+			const handler = new AnthropicHandler({
+				apiKey: "test-api-key",
+				apiModelId: "claude-opus-4-7",
+			})
+
+			const standardCreate = sinon.stub().resolves(createAsyncIterable())
+			const betaCreate = sinon.stub().resolves(createAsyncIterable())
+
+			sinon.stub(handler as unknown as { ensureClient: () => unknown }, "ensureClient").returns({
+				messages: { create: standardCreate },
+				beta: { messages: { _client: {}, create: betaCreate } },
+			})
+
+			const computerTool = {
+				type: "computer_20241022",
+				name: "computer",
+				display_width_px: 1280,
+				display_height_px: 800,
+			} as any
+
+			for await (const _chunk of handler.createMessage(
+				"system",
+				[{ role: "user", content: "screenshot" }],
+				[computerTool],
+			)) {
+			}
+
+			sinon.assert.notCalled(standardCreate)
+			sinon.assert.calledOnce(betaCreate)
+			sinon.assert.calledWithMatch(betaCreate, {
+				betas: [ANTHROPIC_COMPUTER_USE_BETA_2024],
+				stream: true,
+			})
+		})
+	})
+
+	describe("detectComputerUseBeta", () => {
+		it("should return undefined for no tools", () => {
+			should(detectComputerUseBeta(undefined)).equal(undefined)
+			should(detectComputerUseBeta([])).equal(undefined)
+		})
+
+		it("should return the 2025 beta for computer_20250124 tools", () => {
+			const tools = [{ type: "computer_20250124", name: "computer", display_width_px: 1280, display_height_px: 800 }] as any
+			should(detectComputerUseBeta(tools)).equal(ANTHROPIC_COMPUTER_USE_BETA_2025)
+		})
+
+		it("should return the 2024 beta for computer_20241022 tools", () => {
+			const tools = [{ type: "computer_20241022", name: "computer", display_width_px: 1280, display_height_px: 800 }] as any
+			should(detectComputerUseBeta(tools)).equal(ANTHROPIC_COMPUTER_USE_BETA_2024)
+		})
+
+		it("should return undefined for regular Anthropic tools without computer-use type", () => {
+			const tools = [
+				{
+					name: "bash",
+					description: "Run a bash command",
+					input_schema: { type: "object", properties: { command: { type: "string" } } },
+				},
+			] as any
+			should(detectComputerUseBeta(tools)).equal(undefined)
 		})
 	})
 })

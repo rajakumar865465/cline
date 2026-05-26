@@ -18,12 +18,36 @@ import { isClaudeOpusAdaptiveThinkingModel, resolveClaudeOpusAdaptiveThinking } 
 import { buildExternalBasicHeaders } from "@/services/EnvUtils"
 import { ClineStorageMessage } from "@/shared/messages/content"
 import { fetch } from "@/shared/net"
+import { ClineTool } from "@/shared/tools"
 import { ApiHandler, CommonApiHandlerOptions } from "../index"
 import { withRetry } from "../retry"
 import { sanitizeAnthropicMessages } from "../transform/anthropic-format"
 import { ApiStream } from "../transform/stream"
 
 export const ANTHROPIC_FAST_MODE_BETA = "fast-mode-2026-02-01"
+
+/** Beta header required for computer-use-2025-01-24 tools (type: "computer_20250124"). */
+export const ANTHROPIC_COMPUTER_USE_BETA_2025 = "computer-use-2025-01-24"
+/** Beta header required for the original computer-use-2024-10-22 tools (type: "computer_20241022"). */
+export const ANTHROPIC_COMPUTER_USE_BETA_2024 = "computer-use-2024-10-22"
+
+/**
+ * Detect whether the tool list contains a computer-use beta tool and return the
+ * matching beta string, or `undefined` if no computer-use tool is present.
+ *
+ * The Anthropic API requires `betas: ["computer-use-2025-01-24"]` (or the 2024
+ * variant) in every request that includes a `computer_20250124` / `computer_20241022`
+ * tool, and that request must go through `client.beta.messages.create`.
+ */
+export function detectComputerUseBeta(tools?: ClineTool[]): string | undefined {
+	if (!tools?.length) return undefined
+	for (const tool of tools) {
+		const toolType = (tool as { type?: string }).type
+		if (toolType === "computer_20250124") return ANTHROPIC_COMPUTER_USE_BETA_2025
+		if (toolType === "computer_20241022") return ANTHROPIC_COMPUTER_USE_BETA_2024
+	}
+	return undefined
+}
 
 interface AnthropicHandlerOptions extends CommonApiHandlerOptions {
 	apiKey?: string
@@ -96,6 +120,11 @@ export class AnthropicHandler implements ApiHandler {
 		const nativeToolsOn = tools?.length && tools?.length > 0
 		const reasoningOn = (model.info.supportsReasoning ?? false) && budget_tokens !== 0
 
+		// Detect computer-use beta tools (computer_20250124 / computer_20241022).
+		// Requests that include these tools must be routed through client.beta.messages.create
+		// with the appropriate beta header — the standard messages API does not accept them.
+		const computerUseBeta = detectComputerUseBeta(tools as ClineTool[] | undefined)
+
 		// Claude Opus 4.5+ uses adaptive thinking instead of budgeted extended thinking.
 		const isAdaptiveThinkingModel = isClaudeOpusAdaptiveThinkingModel(modelId)
 		const adaptiveThinking = isAdaptiveThinkingModel
@@ -137,28 +166,41 @@ export class AnthropicHandler implements ApiHandler {
 				// - auto: allows Claude to decide whether to call any provided tools or not. This is the default value when tools are provided.
 				// - any: tells Claude that it must use one of the provided tools, but doesn’t force a particular tool.
 				// NOTE: Forcing tool use when tools are provided will result in error when thinking is also enabled.
-				tool_choice: nativeToolsOn && !thinkingEnabled ? { type: "any" } : undefined,
+				// NOTE: computer-use tools require "auto" (not "any") — they cannot be force-invoked.
+				tool_choice: nativeToolsOn && !thinkingEnabled && !computerUseBeta ? { type: "any" } : undefined,
 			}
 			if (outputConfig) {
 				requestBody.output_config = outputConfig
 			}
 
-			stream = useFastMode
-				? await createFastModeMessage(requestBody)
-				: await client.messages.create(
-						requestBody,
-						(() => {
-							// 1m context window beta header
-							if (enable1mContextWindow) {
-								return {
-									headers: {
-										"anthropic-beta": "context-1m-2025-08-07",
-									},
+			if (computerUseBeta) {
+				// Route through the beta API so the computer-use beta header is applied.
+				stream = await (
+					client.beta.messages.create as unknown as (
+						params: BetaMessageCreateParamsStreaming,
+					) => Promise<AsyncIterable<BetaRawMessageStreamEvent>>
+				)({
+					...(requestBody as BetaMessageCreateParamsStreaming),
+					betas: [computerUseBeta],
+				})
+			} else {
+				stream = useFastMode
+					? await createFastModeMessage(requestBody)
+					: await client.messages.create(
+							requestBody,
+							(() => {
+								// 1m context window beta header
+								if (enable1mContextWindow) {
+									return {
+										headers: {
+											"anthropic-beta": "context-1m-2025-08-07",
+										},
+									}
 								}
-							}
-							return undefined
-						})(),
-					)
+								return undefined
+							})(),
+						)
+			}
 		} else {
 			const requestBody: AnthropicMessageCreateParamsStreaming & Record<string, unknown> = {
 				model: modelId,
@@ -175,7 +217,19 @@ export class AnthropicHandler implements ApiHandler {
 				requestBody.output_config = outputConfig
 			}
 
-			stream = useFastMode ? await createFastModeMessage(requestBody) : await client.messages.create(requestBody)
+			if (computerUseBeta) {
+				// Route through the beta API so the computer-use beta header is applied.
+				stream = await (
+					client.beta.messages.create as unknown as (
+						params: BetaMessageCreateParamsStreaming,
+					) => Promise<AsyncIterable<BetaRawMessageStreamEvent>>
+				)({
+					...(requestBody as BetaMessageCreateParamsStreaming),
+					betas: [computerUseBeta],
+				})
+			} else {
+				stream = useFastMode ? await createFastModeMessage(requestBody) : await client.messages.create(requestBody)
+			}
 		}
 
 		const lastStartedToolCall = { id: "", name: "", arguments: "" }
