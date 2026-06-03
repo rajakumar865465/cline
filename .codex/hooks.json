@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "'C:\\Users\\deba_pc.com\\OneDrive\\Desktop\\extension meshuo\\cline\\.codex\\hooks\\claude-code-for-web-setup.sh'"
+          }
+        ]
+      }
+    ]
+  }
+}

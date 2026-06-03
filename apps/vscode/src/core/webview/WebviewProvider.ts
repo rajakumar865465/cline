@@ -111,19 +111,18 @@ export abstract class WebviewProvider {
 				<link rel="stylesheet" type="text/css" href="${stylesUrl}">
 				<link href="${codiconsUrl}" rel="stylesheet" />
 				<meta http-equiv="Content-Security-Policy" content="default-src 'none';
-					connect-src https://*.posthog.com https://*.cline.bot; 
-					font-src ${this.getCspSource()} data:; 
-					style-src ${this.getCspSource()} 'unsafe-inline'; 
-					img-src ${this.getCspSource()} https: data:; 
-					script-src 'nonce-${nonce}' 'unsafe-eval';">
+						connect-src ${this.getCspSource()} https://*.posthog.com https://*.cline.bot https: wss:;
+						font-src ${this.getCspSource()} data:;
+						style-src ${this.getCspSource()} 'unsafe-inline';
+						img-src ${this.getCspSource()} https: data: blob:;
+						script-src 'nonce-${nonce}' 'unsafe-eval' ${this.getCspSource()};">
 				<title>Cline</title>
 			</head>
 			<body>
-				<noscript>You need to enable JavaScript to run this app.</noscript>
-				<div id="root"></div>
-				<script type="module" nonce="${nonce}" src="${scriptUrl}"></script>
-				<script src="http://localhost:8097"></script> 
-			</body>
+					<noscript>You need to enable JavaScript to run this app.</noscript>
+					<div id="root"></div>
+					<script nonce="${nonce}" src="${scriptUrl}"></script>
+				</body>
 		</html>
 		`
 	}

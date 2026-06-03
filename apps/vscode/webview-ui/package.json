@@ -19,6 +19,7 @@
 		"@floating-ui/react": "^0.27.4",
 		"@fontsource/azeret-mono": "^5.2.9",
 		"@heroui/react": "^2.8.0-beta.2",
+		"@heroui/shared-utils": "^2.1.12",
 		"@paper-design/shaders-react": "^0.0.46",
 		"@radix-ui/react-dialog": "^1.1.15",
 		"@radix-ui/react-hover-card": "^1.1.15",
