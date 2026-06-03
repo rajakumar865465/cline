@@ -36,6 +36,53 @@ export const SUPPORTED_BEDROCK_THINKING_MODELS = [
 	"anthropic.claude-haiku-4-5-20251001-v1:0",
 ]
 
+const getBedrockModelFamily = (modelId: string) => {
+	if (modelId.startsWith("anthropic.")) return "Anthropic Claude"
+	if (modelId.startsWith("amazon.")) return "Amazon Nova / Titan"
+	if (modelId.startsWith("minimax.")) return "MiniMax"
+	if (modelId.startsWith("moonshot")) return "Moonshot / Kimi"
+	if (modelId.startsWith("openai.")) return "OpenAI"
+	if (modelId.startsWith("deepseek.")) return "DeepSeek"
+	if (modelId.startsWith("qwen.")) return "Qwen"
+	if (modelId.startsWith("zai.")) return "Z.ai / GLM"
+	if (modelId.startsWith("mistral.")) return "Mistral"
+	if (modelId.startsWith("nvidia.")) return "NVIDIA"
+	if (modelId.startsWith("google.")) return "Google Gemma"
+	if (modelId.startsWith("cohere.")) return "Cohere"
+	if (modelId.startsWith("ai21.")) return "AI21"
+	if (modelId.startsWith("writer.")) return "Writer"
+	return "Other"
+}
+
+const bedrockModelOptions = Object.keys(bedrockModels).map((modelId) => ({
+	modelId,
+	family: getBedrockModelFamily(modelId),
+}))
+
+const renderBedrockModelOptions = () => {
+	const options: JSX.Element[] = []
+	let currentFamily = ""
+
+	for (const { modelId, family } of bedrockModelOptions) {
+		if (family !== currentFamily) {
+			currentFamily = family
+			options.push(
+				<VSCodeOption disabled key={`group-${family}`} value={`__group:${family}`}>
+					{family}
+				</VSCodeOption>,
+			)
+		}
+
+		options.push(
+			<VSCodeOption className="whitespace-normal wrap-break-word max-w-full" key={modelId} value={modelId}>
+				{modelId}
+			</VSCodeOption>,
+		)
+	}
+
+	return options
+}
+
 const AWS_REGIONS = BedrockData.regions
 
 // Z-index constants for proper dropdown layering
@@ -440,6 +487,10 @@ export const BedrockProvider = ({ showModelOptions, isPopup, currentMode }: Bedr
 							className="w-full"
 							id="bedrock-model-dropdown"
 							onChange={(e: any) => {
+								if (e.target.value.startsWith("__group:")) {
+									return
+								}
+
 								const isCustom = e.target.value === "custom"
 
 								handleModeFieldsChange(
@@ -463,16 +514,9 @@ export const BedrockProvider = ({ showModelOptions, isPopup, currentMode }: Bedr
 								)
 							}}
 							value={modeFields.awsBedrockCustomSelected ? "custom" : selectedModelId}>
-							<VSCodeOption value="">Select a model...</VSCodeOption>
-							{Object.keys(bedrockModels).map((modelId) => (
-								<VSCodeOption
-									className="whitespace-normal wrap-break-word max-w-full"
-									key={modelId}
-									value={modelId}>
-									{modelId}
-								</VSCodeOption>
-							))}
 							<VSCodeOption value="custom">Custom</VSCodeOption>
+							<VSCodeOption value="">Select a model...</VSCodeOption>
+							{renderBedrockModelOptions()}
 						</VSCodeDropdown>
 					</DropdownContainer>
 
@@ -503,7 +547,11 @@ export const BedrockProvider = ({ showModelOptions, isPopup, currentMode }: Bedr
 								<VSCodeDropdown
 									className="w-full"
 									id="bedrock-base-model-dropdown"
-									onChange={(e: any) =>
+									onChange={(e: any) => {
+										if (e.target.value.startsWith("__group:")) {
+											return
+										}
+
 										handleModeFieldChange(
 											{
 												plan: "planModeAwsBedrockCustomModelBaseId",
@@ -512,17 +560,10 @@ export const BedrockProvider = ({ showModelOptions, isPopup, currentMode }: Bedr
 											e.target.value,
 											currentMode,
 										)
-									}
+									}}
 									value={modeFields.awsBedrockCustomModelBaseId || bedrockDefaultModelId}>
 									<VSCodeOption value="">Select a model...</VSCodeOption>
-									{Object.keys(bedrockModels).map((modelId) => (
-										<VSCodeOption
-											className="whitespace-normal wrap-break-word max-w-full"
-											key={modelId}
-											value={modelId}>
-											{modelId}
-										</VSCodeOption>
-									))}
+									{renderBedrockModelOptions()}
 								</VSCodeDropdown>
 							</DropdownContainer>
 						</div>

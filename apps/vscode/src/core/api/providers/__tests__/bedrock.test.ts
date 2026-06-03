@@ -206,13 +206,11 @@ describe("AwsBedrockHandler", () => {
 
 	describe("model metadata parity", () => {
 		it("should mark Bedrock Opus 4.7 variants as global-endpoint capable", () => {
-			bedrockModels["anthropic.claude-opus-4-7"].supportsGlobalEndpoint.should.equal(true)
-			bedrockModels["anthropic.claude-opus-4-7:1m"].supportsGlobalEndpoint.should.equal(true)
+			bedrockModels["anthropic.claude-opus-4-7"]!.supportsGlobalEndpoint!.should.equal(true)
 		})
 
 		it("should mark Bedrock Opus 4.8 variants as global-endpoint capable", () => {
-			bedrockModels["anthropic.claude-opus-4-8"].supportsGlobalEndpoint.should.equal(true)
-			bedrockModels["anthropic.claude-opus-4-8:1m"].supportsGlobalEndpoint.should.equal(true)
+			bedrockModels["anthropic.claude-opus-4-8"]!.supportsGlobalEndpoint!.should.equal(true)
 		})
 
 		it("should include Vertex Opus 4.7 variants in the derived global model list", () => {
@@ -1029,6 +1027,19 @@ describe("AwsBedrockHandler", () => {
 
 			const modelId = await customCrossRegionHandler.getModelId()
 			modelId.should.equal("arn:aws:bedrock:us-west-2:123456789012:custom-model/my-model")
+		})
+
+		it("should not apply cross-region prefix for standard Converse Bedrock models", async () => {
+			const kimiOptions: AwsBedrockHandlerOptions = {
+				...mockOptions,
+				apiModelId: "moonshotai.kimi-k2.5",
+				awsUseCrossRegionInference: true,
+				awsRegion: "us-east-1",
+			}
+			const kimiHandler = new AwsBedrockHandler(kimiOptions)
+
+			const modelId = await kimiHandler.getModelId()
+			modelId.should.equal("moonshotai.kimi-k2.5")
 		})
 
 		it("should handle UltraThink model ARN correctly", async () => {

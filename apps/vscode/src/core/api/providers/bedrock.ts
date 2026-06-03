@@ -10,7 +10,14 @@ import {
 	InvokeModelWithResponseStreamCommand,
 } from "@aws-sdk/client-bedrock-runtime"
 import { fromNodeProviderChain } from "@aws-sdk/credential-providers"
-import { type BedrockModelId, bedrockDefaultModelId, bedrockModels, CLAUDE_SONNET_1M_SUFFIX, type ModelInfo } from "@shared/api"
+import {
+	type BedrockModelId,
+	bedrockDefaultModelId,
+	bedrockModels,
+	bedrockUnsupportedModels,
+	CLAUDE_SONNET_1M_SUFFIX,
+	type ModelInfo,
+} from "@shared/api"
 import { isClaudeOpusAdaptiveThinkingModel, resolveClaudeOpusAdaptiveThinking } from "@shared/utils/reasoning-support"
 import { calculateApiCostOpenAI, calculateApiCostQwen } from "@utils/cost"
 import { ExtensionRegistryInfo } from "@/registry"
@@ -20,7 +27,7 @@ import type { ClineTool } from "@/shared/tools"
 import type { ApiHandler, CommonApiHandlerOptions } from "../"
 import { withRetry } from "../retry"
 import { convertToR1Format } from "../transform/r1-format"
-import type { ApiStream } from "../transform/stream"
+import type { ApiStream, ApiStreamChunk } from "../transform/stream"
 
 export interface AwsBedrockHandlerOptions extends CommonApiHandlerOptions {
 	apiModelId?: string
@@ -110,6 +117,18 @@ interface ToolUseDelta {
 
 // Define types for supported content types
 type SupportedContentType = "text" | "image" | "thinking" | "redacted_thinking" | "document"
+type BedrockModelFamily =
+	| "anthropic"
+	| "nova"
+	| "minimax"
+	| "moonshot"
+	| "openai"
+	| "deepseek"
+	| "qwen"
+	| "zai"
+	| "mistral"
+	| "cohere"
+	| "standard"
 
 interface ContentItem {
 	type: SupportedContentType
@@ -173,35 +192,103 @@ export class AwsBedrockHandler implements ApiHandler {
 		const baseModelId =
 			(this.options.awsBedrockCustomSelected ? this.options.awsBedrockCustomModelBaseId : modelId) || modelId
 
+		if (this.isUnsupportedChatModelId(modelId) || this.isUnsupportedChatModelId(baseModelId)) {
+			throw new Error(`Bedrock model ${modelId} is not supported for Cline chat requests.`)
+		}
+
+		const modelFamily = this.detectModelFamily(baseModelId || modelId)
+
 		// Check if this is an Amazon Nova model
-		if (baseModelId.includes("amazon.nova")) {
+		if (modelFamily === "nova") {
+			this.logBedrockRequestDebug("ConverseStream", modelId, modelFamily, this.getSafeMaxTokens(model.info, "nova", modelId))
 			yield* this.createNovaMessage(systemPrompt, messages, modelId, model, tools)
 			return
 		}
 
-		if (baseModelId.includes("openai")) {
-			yield* this.createOpenAIMessage(systemPrompt, messages, modelId, model, tools)
+		if (modelFamily === "anthropic") {
+			this.logBedrockRequestDebug("ConverseStream", modelId, modelFamily, this.getSafeMaxTokens(model.info, "anthropic", modelId))
+			yield* this.createAnthropicMessage(systemPrompt, messages, modelId, model, enable1mContextWindow, tools)
 			return
 		}
 
-		// Check if this is a Qwen model
-		if (baseModelId.includes("qwen")) {
-			yield* this.createQwenMessage(systemPrompt, messages, modelId, model, tools)
+		if (modelFamily === "deepseek" && this.getBaseModelId(baseModelId).includes("deepseek.r1")) {
+			this.logBedrockRequestDebug("InvokeModel", modelId, modelFamily, this.getSafeMaxTokens(model.info, "deepseek", modelId))
+			yield* this.createDeepseekMessage(systemPrompt, messages, modelId, model)
 			return
 		}
 
-		// Check if this is a Deepseek model
-		if (baseModelId.includes("deepseek")) {
-			yield* this.createDeepseekMessage(systemPrompt, messages, modelId, model, tools)
+		yield* this.createStandardConverseMessage(systemPrompt, messages, modelId, model, modelFamily, tools)
+	}
+
+	private getBaseModelId(modelId: string): string {
+		const id = modelId.toLowerCase()
+		const arnModelId = id.split("/").pop() || id
+
+		return arnModelId.replace(/^(us|eu|ap|jp|apac|global)\./, "")
+	}
+
+	private detectModelFamily(modelId: string): BedrockModelFamily {
+		const baseModelId = this.getBaseModelId(modelId)
+
+		if (baseModelId.includes("anthropic.") || baseModelId.includes("claude")) return "anthropic"
+		if (baseModelId.startsWith("amazon.nova")) return "nova"
+		if (baseModelId.startsWith("minimax.")) return "minimax"
+		if (baseModelId.startsWith("moonshot.") || baseModelId.startsWith("moonshotai.")) return "moonshot"
+		if (baseModelId.startsWith("openai.")) return "openai"
+		if (baseModelId.startsWith("deepseek.")) return "deepseek"
+		if (baseModelId.startsWith("qwen.")) return "qwen"
+		if (baseModelId.startsWith("zai.")) return "zai"
+		if (baseModelId.startsWith("mistral.")) return "mistral"
+		if (baseModelId.startsWith("cohere.command")) return "cohere"
+
+		return "standard"
+	}
+
+	private isStandardConverseFamily(modelFamily: BedrockModelFamily): boolean {
+		return !["anthropic", "nova"].includes(modelFamily)
+	}
+
+	private logBedrockRequestDebug(
+		apiMethod: "ConverseStream" | "Converse" | "InvokeModel",
+		modelId: string,
+		modelFamily: BedrockModelFamily,
+		finalMaxTokens: number,
+	): void {
+		if (process.env.NODE_ENV !== "development") {
 			return
 		}
 
-		// Default: Use Anthropic Converse API for all Anthropic models
-		yield* this.createAnthropicMessage(systemPrompt, messages, modelId, model, enable1mContextWindow, tools)
+		Logger.log("[bedrock] request", {
+			providerId: "bedrock",
+			modelId,
+			family: modelFamily,
+			region: this.getRegion(),
+			apiMethod,
+			maxTokens: finalMaxTokens,
+		})
+	}
+
+	private isUnsupportedChatModelId(modelId: string): boolean {
+		if (modelId in bedrockUnsupportedModels) {
+			return true
+		}
+
+		const id = modelId.toLowerCase()
+		const baseId = id.replace(/^(us|eu|ap|jp|apac|global)\./, "").split("/").pop() || id
+
+		if (baseId in bedrockUnsupportedModels) {
+			return true
+		}
+
+		return /(?:embed|embedding|rerank|safeguard|sonic|reel|marengo|pegasus|stable-|upscale|remove-background|erase-object|outpaint|inpaint|style-transfer|search-re|control-|canvas)/.test(
+			baseId,
+		)
 	}
 
 	getModel(): { id: string; info: ModelInfo } {
 		const modelId = this.options.apiModelId
+
+		// Check static models first
 		if (modelId && modelId in bedrockModels) {
 			const id = modelId as BedrockModelId
 			return { id, info: bedrockModels[id] }
@@ -210,7 +297,7 @@ export class AwsBedrockHandler implements ApiHandler {
 		const customSelected = this.options.awsBedrockCustomSelected
 		const baseModel = this.options.awsBedrockCustomModelBaseId
 
-		// Handle custom models
+		// Handle custom models (inference profiles, ARNs, etc.)
 		if (customSelected && modelId) {
 			// If base model is provided and valid, use its capabilities
 			if (baseModel && baseModel in bedrockModels) {
@@ -219,17 +306,133 @@ export class AwsBedrockHandler implements ApiHandler {
 					info: bedrockModels[baseModel as BedrockModelId],
 				}
 			}
-			// For custom models without valid base model in bedrock model list, use default model's capabilities
+
+			// Try to infer capabilities from model ID for common patterns
+			const inferredInfo = this.inferModelInfoFromId(modelId)
+			if (inferredInfo) {
+				return {
+					id: modelId,
+					info: inferredInfo,
+				}
+			}
+
+			// Fall back to conservative custom-model capabilities
 			return {
 				id: modelId,
-				info: bedrockModels[bedrockDefaultModelId],
+				info: {
+					maxTokens: 8_192,
+					contextWindow: 128_000,
+					supportsImages: false,
+					supportsPromptCache: false,
+				},
 			}
 		}
 
+		// Default model
 		return {
 			id: bedrockDefaultModelId,
 			info: bedrockModels[bedrockDefaultModelId],
 		}
+	}
+
+	/**
+	 * Infers model capabilities from model ID for custom models
+	 */
+	private inferModelInfoFromId(modelId: string): ModelInfo | null {
+		const id = modelId.toLowerCase()
+
+		// Handle inference profile IDs (us., eu., global., etc.)
+		const inferenceProfileMatch = id.match(/^(us|eu|ap|jp|apac|global)\.(.+)/)
+		if (inferenceProfileMatch) {
+			const baseModelId = inferenceProfileMatch[2]
+			if (baseModelId in bedrockModels) {
+				return bedrockModels[baseModelId as BedrockModelId]
+			}
+		}
+
+		// Handle ARNs
+		if (id.startsWith("arn:aws:bedrock:")) {
+			// Extract model ID from ARN
+			const arnParts = id.split("/")
+			const potentialModelId = arnParts[arnParts.length - 1]
+			if (potentialModelId && potentialModelId in bedrockModels) {
+				return bedrockModels[potentialModelId as BedrockModelId]
+			}
+		}
+
+		// Infer from common patterns
+		const isClaudeOpus4 = id.includes("opus-4")
+		const isClaudeSonnet4 = id.includes("sonnet-4")
+		const isClaudeHaiku4 = id.includes("haiku-4")
+		const isClaude = id.includes("claude") || id.includes("anthropic")
+		const isNova = id.includes("nova")
+		const isMiniMax = id.includes("minimax")
+		const isLargeUnknownChatModel = /moonshot|kimi|qwen|glm|zai|mistral|nvidia|gemma|cohere|ai21|writer|openai|gpt-oss/.test(id)
+
+		// Opus 4.x models
+		if (isClaudeOpus4) {
+			return {
+				maxTokens: 128_000,
+				contextWindow: id.includes(":1m") ? 1_000_000 : 200_000,
+				supportsImages: true,
+				supportsPromptCache: true,
+				supportsReasoning: true,
+				supportsGlobalEndpoint: id.startsWith("global."),
+			}
+		}
+
+		// Sonnet/Haiku 4.x models
+		if (isClaudeSonnet4 || isClaudeHaiku4) {
+			return {
+				maxTokens: 64_000,
+				contextWindow: id.includes(":1m") || id.includes("sonnet-4-6") ? 1_000_000 : 200_000,
+				supportsImages: true,
+				supportsPromptCache: true,
+				supportsReasoning: true,
+				supportsGlobalEndpoint: id.startsWith("global."),
+			}
+		}
+
+		// Other Claude models
+		if (isClaude) {
+			return {
+				maxTokens: 8_192,
+				contextWindow: 200_000,
+				supportsImages: true,
+				supportsPromptCache: false,
+			}
+		}
+
+		// Nova models
+		if (isNova) {
+			return {
+				maxTokens: 5_000,
+				contextWindow: 300_000,
+				supportsImages: true,
+				supportsPromptCache: true,
+			}
+		}
+
+		// MiniMax
+		if (isMiniMax) {
+			return {
+				maxTokens: 16_000,
+				contextWindow: 128_000,
+				supportsImages: false,
+				supportsPromptCache: false,
+			}
+		}
+
+		if (isLargeUnknownChatModel) {
+			return {
+				maxTokens: 16_000,
+				contextWindow: 128_000,
+				supportsImages: id.includes("vl") || id.includes("vision"),
+				supportsPromptCache: false,
+			}
+		}
+
+		return null
 	}
 
 	// Default AWS region
@@ -327,6 +530,10 @@ export class AwsBedrockHandler implements ApiHandler {
 	 */
 	async getModelId(): Promise<string> {
 		if (!this.options.awsBedrockCustomSelected && this.options.awsUseCrossRegionInference) {
+			if (this.isStandardConverseFamily(this.detectModelFamily(this.getModel().id))) {
+				return this.getModel().id
+			}
+
 			if (this.getModel().info.supportsGlobalEndpoint && this.options.awsUseGlobalInference) {
 				return `global.${this.getModel().id}`
 			}
@@ -401,7 +608,7 @@ export class AwsBedrockHandler implements ApiHandler {
 			accept: "application/json",
 			body: JSON.stringify({
 				prompt: formattedPrompt,
-				max_tokens: model.info.maxTokens || 8000,
+				max_tokens: this.getSafeMaxTokens(model.info, "deepseek", modelId),
 				temperature: 0,
 			}),
 		})
@@ -538,8 +745,8 @@ export class AwsBedrockHandler implements ApiHandler {
 				} else {
 					// Extract text content from message parts
 					content = message.content
-						.filter((part) => part.type === "text")
-						.map((part) => part.text)
+						.filter((part: { type: string }) => part.type === "text")
+						.map((part: { type: string; text?: string }) => part.text ?? "")
 						.join("\n")
 				}
 			}
@@ -874,9 +1081,11 @@ export class AwsBedrockHandler implements ApiHandler {
 	}
 
 	/**
-	 * Gets inference configuration for different model types
+	 * Gets inference configuration for different model types with safe max token clamping
 	 */
 	private getInferenceConfig(modelInfo: ModelInfo, modelType: "anthropic" | "nova", modelId?: string): any {
+		const safeMaxTokens = this.getSafeMaxTokens(modelInfo, modelType, modelId)
+
 		// For Anthropic models with thinking enabled, temperature must be 1
 		if (modelType === "anthropic") {
 			const budget_tokens = this.options.thinkingBudgetTokens || 0
@@ -886,15 +1095,33 @@ export class AwsBedrockHandler implements ApiHandler {
 			const isAdaptiveThinkingModel = isClaudeOpusAdaptiveThinkingModel(modelId)
 
 			return {
-				maxTokens: modelInfo.maxTokens || 8192,
+				maxTokens: safeMaxTokens,
 				...(isAdaptiveThinkingModel ? {} : { temperature: reasoningOn ? 1 : 0 }),
 			}
 		}
 
 		return {
-			maxTokens: modelInfo.maxTokens || (modelType === "nova" ? 5000 : 8192),
+			maxTokens: safeMaxTokens,
 			temperature: 0,
 		}
+	}
+
+	private getSafeMaxTokens(
+		modelInfo: ModelInfo,
+		modelType: "anthropic" | "nova" | "deepseek" | "openai" | "qwen" | "standard",
+		modelId?: string,
+		requestedMaxTokens?: number,
+	): number {
+		const defaultMaxTokens = modelType === "nova" ? 5_000 : modelType === "deepseek" ? 8_000 : 8_192
+		const configuredModelMaxTokens = modelInfo.maxTokens ?? defaultMaxTokens
+		const normalizedModelId = modelId?.toLowerCase() || ""
+		const modelMaxTokens =
+			normalizedModelId.includes("claude-sonnet-4-5") || normalizedModelId.includes("claude-sonnet-4-6")
+				? Math.min(configuredModelMaxTokens, 64_000)
+				: configuredModelMaxTokens
+		const requestedOrModelMaxTokens = requestedMaxTokens ?? modelMaxTokens
+
+		return Math.min(requestedOrModelMaxTokens, modelMaxTokens)
 	}
 
 	/**
@@ -1188,6 +1415,133 @@ export class AwsBedrockHandler implements ApiHandler {
 		yield* this.executeConverseStream(command, model.info)
 	}
 
+	private async *createStandardConverseMessage(
+		systemPrompt: string,
+		messages: ClineStorageMessage[],
+		modelId: string,
+		model: { id: string; info: ModelInfo },
+		modelFamily: BedrockModelFamily,
+		tools?: ClineTool[],
+	): ApiStream {
+		const formattedMessages = this.formatMessagesForConverseAPI(messages)
+		const systemMessages = systemPrompt ? [{ text: systemPrompt }] : undefined
+		const finalMaxTokens = this.getSafeMaxTokens(model.info, "standard", modelId, 8_192)
+		const inferenceConfig = {
+			maxTokens: finalMaxTokens,
+			temperature: modelFamily === "moonshot" ? 0.2 : 0,
+			...(modelFamily === "moonshot" ? { topP: 0.9 } : {}),
+		}
+		const toolConfig = this.mapClineToolsToBedrockToolConfig(tools)
+		const streamCommand = new ConverseStreamCommand({
+			modelId,
+			messages: formattedMessages,
+			system: systemMessages,
+			inferenceConfig,
+			...(toolConfig ? { toolConfig } : {}),
+		})
+
+		try {
+			this.logBedrockRequestDebug("ConverseStream", modelId, modelFamily, finalMaxTokens)
+			yield* this.executeConverseStream(streamCommand, model.info)
+		} catch (error) {
+			if (!this.shouldFallbackToConverse(error, modelFamily)) {
+				throw error
+			}
+
+			Logger.warn(`Bedrock ConverseStream failed for ${modelId}; falling back to Converse:`, error)
+			this.logBedrockRequestDebug("Converse", modelId, modelFamily, finalMaxTokens)
+			yield* this.executeConverse(systemPrompt, messages, modelId, model, modelFamily, inferenceConfig, toolConfig)
+		}
+	}
+
+	private shouldFallbackToConverse(error: unknown, modelFamily: BedrockModelFamily): boolean {
+		if (modelFamily !== "moonshot") {
+			return false
+		}
+
+		const errorName = typeof error === "object" && error && "name" in error ? String(error.name) : ""
+		const errorMessage = error instanceof Error ? error.message : String(error)
+
+		return /model identifier|stream|streaming|not supported|validation/i.test(`${errorName} ${errorMessage}`)
+	}
+
+	private async *executeConverse(
+		systemPrompt: string,
+		messages: ClineStorageMessage[],
+		modelId: string,
+		model: { id: string; info: ModelInfo },
+		modelFamily: BedrockModelFamily,
+		inferenceConfig: { maxTokens: number; temperature: number; topP?: number },
+		toolConfig?: ToolConfiguration,
+	): ApiStream {
+		const client = await this.getBedrockClient()
+		const formattedMessages = this.formatMessagesForConverseAPI(messages)
+		const systemMessages = systemPrompt ? [{ text: systemPrompt }] : undefined
+		const command = new ConverseCommand({
+			modelId,
+			messages: formattedMessages,
+			system: systemMessages,
+			inferenceConfig,
+			...(toolConfig ? { toolConfig } : {}),
+		})
+		const inputTokenEstimate = this.estimateInputTokens(systemPrompt, messages)
+		const response = await client.send(command)
+		const { fullText, reasoningText } = this.extractConverseResponseText(response)
+		const outputTokens = response.usage?.outputTokens || this.estimateTokenCount(fullText + reasoningText)
+		const inputTokens = response.usage?.inputTokens || inputTokenEstimate
+		const calculateCost = modelFamily === "qwen" ? calculateApiCostQwen : calculateApiCostOpenAI
+
+		yield* this.yieldChunkedText(reasoningText, "reasoning")
+		yield* this.yieldChunkedText(fullText, "text")
+		yield {
+			type: "usage",
+			inputTokens,
+			outputTokens,
+			totalCost: calculateCost(model.info, inputTokens, outputTokens, 0, 0),
+		}
+	}
+
+	private extractConverseResponseText(response: any): {
+		fullText: string
+		reasoningText: string
+	} {
+		let fullText = ""
+		let reasoningText = ""
+		const content = (response as any).output?.message?.content
+
+		if (Array.isArray(content)) {
+			for (const contentBlock of content) {
+				if ("reasoningContent" in contentBlock && contentBlock.reasoningContent) {
+					const reasoning = contentBlock.reasoningContent
+					if ("reasoningText" in reasoning && reasoning.reasoningText && "text" in reasoning.reasoningText) {
+						reasoningText += reasoning.reasoningText.text
+					}
+				} else if ("text" in contentBlock && contentBlock.text) {
+					fullText += contentBlock.text
+				}
+			}
+		}
+
+		return { fullText, reasoningText }
+	}
+
+	private *yieldChunkedText(text: string, type: "text" | "reasoning"): Generator<ApiStreamChunk> {
+		if (!text) {
+			return
+		}
+
+		const chunkSize = 1000
+		for (let i = 0; i < text.length; i += chunkSize) {
+			const chunk = text.slice(i, Math.min(i + chunkSize, text.length))
+
+			if (type === "reasoning") {
+				yield { type: "reasoning", reasoning: chunk }
+			} else {
+				yield { type: "text", text: chunk }
+			}
+		}
+	}
+
 	/**
 	 * Creates a message using OpenAI models through AWS Bedrock
 	 * Uses non-streaming Converse API and simulates streaming for models that don't support it
@@ -1215,7 +1569,7 @@ export class AwsBedrockHandler implements ApiHandler {
 			messages: formattedMessages,
 			system: systemMessages,
 			inferenceConfig: {
-				maxTokens: model.info.maxTokens || 8192,
+				maxTokens: this.getSafeMaxTokens(model.info, "openai", modelId),
 				temperature: 0,
 			},
 			...(toolConfig ? { toolConfig } : {}),
@@ -1353,7 +1707,7 @@ export class AwsBedrockHandler implements ApiHandler {
 			messages: formattedMessages,
 			system: systemMessages,
 			inferenceConfig: {
-				maxTokens: model.info.maxTokens || 8192,
+				maxTokens: this.getSafeMaxTokens(model.info, "qwen", modelId),
 				temperature: 0,
 			},
 			...(toolConfig ? { toolConfig } : {}),
